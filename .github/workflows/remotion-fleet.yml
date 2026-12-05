@@ -1,0 +1,262 @@
+name: Style-Short — 20-Runner GitHub Render & Stills Fleet
+
+on:
+  push:
+    paths:
+      - '.fleet/request.json'
+  workflow_dispatch:
+    inputs:
+      composition_id:
+        description: 'Remotion composition ID (e.g. Sarajevo1914 or Mill)'
+        required: true
+        default: 'Abilene'
+      film_slug:
+        description: 'Film folder slug (e.g. sarajevo-1914 or mill)'
+        required: true
+        default: 'abilene'
+      mode:
+        description: 'stills = fast contact sheet + frames | render = 20-runner full MP4'
+        required: true
+        default: 'stills'
+        type: choice
+        options:
+          - 'stills'
+          - 'render'
+      stills_frames:
+        description: 'Optional space-separated frame numbers for stills (leave empty for 16 auto-spread frames)'
+        required: false
+        default: ''
+      audio_file:
+        description: 'Path relative to repo root for voiceover audio'
+        required: false
+        default: 'kit/public/abilene/voice.wav'
+      quality:
+        description: '0 = fast draft, 1 = full motion-blur quality'
+        required: true
+        default: '1'
+        type: choice
+        options:
+          - '0'
+          - '1'
+      captions:
+        description: 'Burn captions into render (default true)'
+        required: true
+        default: true
+        type: boolean
+      kit_dir:
+        description: 'Path to style-short kit directory in repo'
+        required: false
+        default: 'kit'
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    outputs:
+      composition_id: ${{ steps.cfg.outputs.composition_id }}
+      film_slug: ${{ steps.cfg.outputs.film_slug }}
+      mode: ${{ steps.cfg.outputs.mode }}
+      stills_frames: ${{ steps.cfg.outputs.stills_frames }}
+      audio_file: ${{ steps.cfg.outputs.audio_file }}
+      quality: ${{ steps.cfg.outputs.quality }}
+      captions: ${{ steps.cfg.outputs.captions }}
+      kit_dir: ${{ steps.cfg.outputs.kit_dir }}
+      total_frames: ${{ steps.meta.outputs.total_frames }}
+      fps: ${{ steps.meta.outputs.fps }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - name: Unpack project
+        run: unzip -q project.zip -d kit
+
+      - name: Load Fleet Request Config
+        id: cfg
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "composition_id=${{ inputs.composition_id }}" >> "$GITHUB_OUTPUT"
+            echo "film_slug=${{ inputs.film_slug }}" >> "$GITHUB_OUTPUT"
+            echo "mode=${{ inputs.mode }}" >> "$GITHUB_OUTPUT"
+            echo "stills_frames=${{ inputs.stills_frames }}" >> "$GITHUB_OUTPUT"
+            echo "audio_file=${{ inputs.audio_file }}" >> "$GITHUB_OUTPUT"
+            echo "quality=${{ inputs.quality }}" >> "$GITHUB_OUTPUT"
+            echo "captions=${{ inputs.captions }}" >> "$GITHUB_OUTPUT"
+            echo "kit_dir=${{ inputs.kit_dir }}" >> "$GITHUB_OUTPUT"
+          else
+            node -e "
+              const fs = require('fs');
+              const r = JSON.parse(fs.readFileSync('.fleet/request.json', 'utf-8'));
+              const out = process.env.GITHUB_OUTPUT;
+              fs.appendFileSync(out, 'composition_id=' + (r.composition_id || r.id || 'Mill') + '\n');
+              fs.appendFileSync(out, 'film_slug=' + (r.film_slug || r.film || (r.composition_id || 'mill').toLowerCase()) + '\n');
+              fs.appendFileSync(out, 'mode=' + (r.mode || 'stills') + '\n');
+              fs.appendFileSync(out, 'stills_frames=' + (Array.isArray(r.frames) ? r.frames.join(' ') : (r.frames || '')) + '\n');
+              fs.appendFileSync(out, 'audio_file=' + (r.audio_file || '') + '\n');
+              fs.appendFileSync(out, 'quality=' + String(r.quality ?? 1) + '\n');
+              fs.appendFileSync(out, 'captions=' + String(r.captions !== false) + '\n');
+              fs.appendFileSync(out, 'kit_dir=' + (r.kit_dir || 'tools/style-short/kit') + '\n');
+            "
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Kit Dependencies & Typecheck
+        working-directory: ${{ steps.cfg.outputs.kit_dir }}
+        run: |
+          npm ci
+          npm run typecheck
+
+      - name: Probe Composition Duration & FPS
+        id: meta
+        working-directory: ${{ steps.cfg.outputs.kit_dir }}
+        env:
+          GL: swangle
+        run: |
+          JSON=$(node scripts/render.mjs --id "${{ steps.cfg.outputs.composition_id }}" --probe | tail -n 1)
+          echo "PROBE=$JSON"
+          TOTAL=$(node -e "console.log(JSON.parse(process.argv[1]).durationInFrames)" "$JSON")
+          FPS=$(node -e "console.log(JSON.parse(process.argv[1]).fps)" "$JSON")
+          echo "total_frames=$TOTAL" >> "$GITHUB_OUTPUT"
+          echo "fps=$FPS" >> "$GITHUB_OUTPUT"
+
+  # --------------------------------------------------------------------
+  # MODE 1: FAST PREVIEW STILLS + CONTACT SHEET (OFFLOADED TO GITHUB)
+  # --------------------------------------------------------------------
+  stills_preview:
+    needs: [probe]
+    if: ${{ needs.probe.outputs.mode == 'stills' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - name: Unpack project
+        run: unzip -q project.zip -d kit
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install pillow
+      - name: Render Stills & Build Contact Sheet (GL=swangle)
+        working-directory: ${{ needs.probe.outputs.kit_dir }}
+        env:
+          GL: swangle
+        run: |
+          npm ci
+          CAP_FLAG=""
+          if [ "${{ needs.probe.outputs.captions }}" = "false" ]; then CAP_FLAG="--nocaps"; fi
+          OUT_DIR="out/${{ needs.probe.outputs.film_slug }}/stills"
+          if [ -n "${{ needs.probe.outputs.stills_frames }}" ]; then
+            node scripts/stills.mjs ${{ needs.probe.outputs.stills_frames }} --id "${{ needs.probe.outputs.composition_id }}" --quality 0 --scale 1 --out "$OUT_DIR" $CAP_FLAG
+          else
+            node scripts/stills.mjs --count 16 --id "${{ needs.probe.outputs.composition_id }}" --quality 0 --scale 1 --out "$OUT_DIR" $CAP_FLAG
+          fi
+          python3 scripts/sheet.py "$OUT_DIR" "out/${{ needs.probe.outputs.film_slug }}/sheet.jpg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fleet-stills-${{ needs.probe.outputs.film_slug }}
+          path: |
+            ${{ needs.probe.outputs.kit_dir }}/out/${{ needs.probe.outputs.film_slug }}/sheet.jpg
+            ${{ needs.probe.outputs.kit_dir }}/out/${{ needs.probe.outputs.film_slug }}/stills/*.png
+
+  # --------------------------------------------------------------------
+  # MODE 2: 20-RUNNER PARALLEL FINAL MP4 RENDER FLEET
+  # --------------------------------------------------------------------
+  render_chunk:
+    needs: [probe]
+    if: ${{ needs.probe.outputs.mode == 'render' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: true
+      max-parallel: 20
+      matrix:
+        chunk: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - name: Unpack project
+        run: unzip -q project.zip -d kit
+      - uses: actions/setup-node@v4
+        with: { node-version: '20' }
+      - name: Render Slice ${{ matrix.chunk }}/20 (GL=swangle)
+        working-directory: ${{ needs.probe.outputs.kit_dir }}
+        env:
+          GL: swangle
+        run: |
+          npm ci
+          TOTAL=${{ needs.probe.outputs.total_frames }}
+          PER=$(( (TOTAL + 19) / 20 ))
+          FROM=$(( ${{ matrix.chunk }} * PER ))
+          TO=$(( FROM + PER - 1 ))
+          LAST=$(( TOTAL - 1 ))
+          if [ "$TO" -gt "$LAST" ]; then TO=$LAST; fi
+          PAD=$(printf "%02d" ${{ matrix.chunk }})
+          CAP_FLAG=""
+          if [ "${{ needs.probe.outputs.captions }}" = "false" ]; then CAP_FLAG="--nocaps"; fi
+          if [ "$FROM" -le "$TO" ]; then
+            node scripts/render.mjs \
+              --id "${{ needs.probe.outputs.composition_id }}" \
+              --film "${{ needs.probe.outputs.film_slug }}" \
+              --name "chunk_${PAD}" \
+              --quality "${{ needs.probe.outputs.quality }}" \
+              --scale 1 \
+              --concurrency 2 \
+              --from "$FROM" --to "$TO" $CAP_FLAG
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fleet-chunk-${{ matrix.chunk }}
+          path: "${{ needs.probe.outputs.kit_dir }}/out/${{ needs.probe.outputs.film_slug }}/chunk_*.mp4"
+          if-no-files-found: ignore
+
+  stitch_final:
+    needs: [probe, render_chunk]
+    if: ${{ needs.probe.outputs.mode == 'render' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - name: Unpack project
+        run: unzip -q project.zip -d kit
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - uses: actions/download-artifact@v4
+        with:
+          path: chunks
+          pattern: fleet-chunk-*
+          merge-multiple: true
+      - name: Stitch 20 Chunks + Apply Project Voice-Only Mix
+        run: |
+          KIT="${{ needs.probe.outputs.kit_dir }}"
+          SLUG="${{ needs.probe.outputs.film_slug }}"
+          EXPECTED=$(( (${{ needs.probe.outputs.total_frames }} + ((${{ needs.probe.outputs.total_frames }} + 19) / 20) - 1) / ((${{ needs.probe.outputs.total_frames }} + 19) / 20) ))
+          COUNT=$(find "${GITHUB_WORKSPACE}/chunks" -name "chunk_*.mp4" -type f | wc -l)
+          if [ "$COUNT" -ne "$EXPECTED" ]; then echo "Missing chunks: expected $EXPECTED, found $COUNT" >&2; exit 1; fi
+          ls -1 "${GITHUB_WORKSPACE}/chunks"/chunk_*.mp4 | sort -V | awk '{print "file \x27" $0 "\x27"}' > "$RUNNER_TEMP/concat.txt"
+          cat "$RUNNER_TEMP/concat.txt"
+          mkdir -p "$KIT/out/$SLUG"
+          ffmpeg -y -f concat -safe 0 -i "$RUNNER_TEMP/concat.txt" -c:v copy "$KIT/out/$SLUG/fleet_picture.mp4"
+          AUDIO="${{ needs.probe.outputs.audio_file }}"
+          if [ -z "$AUDIO" ] || [ ! -f "$AUDIO" ]; then
+            echo "Required voiceover not found: $AUDIO" >&2
+            exit 1
+          fi
+          EXPECTED="$KIT/public/$SLUG/voice.wav"
+          mkdir -p "$(dirname "$EXPECTED")"
+          if [ "$(realpath "$AUDIO")" != "$(realpath -m "$EXPECTED")" ]; then cp "$AUDIO" "$EXPECTED"; fi
+          (cd "$KIT" && python3 scripts/mix.py --film "$SLUG" "out/$SLUG/fleet_picture.mp4" final_short.mp4)
+          ls -lh "$KIT/final_short.mp4"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fleet-final-mp4-${{ needs.probe.outputs.film_slug }}
+          path: ${{ needs.probe.outputs.kit_dir }}/final_short.mp4
